@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>The Line</title>
+<link rel="icon" href="data:,">
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;-webkit-user-select:none;user-select:none}
+  canvas{position:fixed;inset:0;width:100vw;height:100vh;height:100lvh;display:block;touch-action:none}
+  .hud{position:fixed;left:12px;bottom:calc(12px + env(safe-area-inset-bottom));font:12px/1.4 ui-monospace,monospace;color:#ffffffa0;pointer-events:none}
+  .gyro{position:fixed;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));font:12px ui-monospace,monospace;color:#fff;background:#0008;border:1px solid #fff4;border-radius:99px;padding:8px 14px}
+  .title{position:fixed;left:12px;top:calc(12px + env(safe-area-inset-top));font:12px/1.5 ui-monospace,monospace;color:#ffffffb0;pointer-events:none;letter-spacing:.08em}
+  .title b{display:block;font-weight:500;color:#fff;font-size:14px;letter-spacing:.22em}
+  .title a{color:#ffffff70;text-decoration:none;letter-spacing:0}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="title"><b>THE LINE</b>the critical line Re(s) = 1/2 &middot; 30 zeros<br><a href="./">&larr; mathkit</a></div>
+<div class="hud" id="hud"></div>
+<script>
+'use strict';
+/* Imaginary parts of the first 30 nontrivial zeros of the Riemann zeta function,
+   rho_n = 1/2 + i*gamma_n, rounded to 9 decimal places.
+   Source: Andrew Odlyzko, "Tables of zeros of the Riemann zeta function",
+   https://www-users.cse.umn.edu/~odlyzko/zeta_tables/zeros1  (retrieved 2026-12-09). */
+const ZEROS = [
+  14.134725142, 21.022039639, 25.010857580, 30.424876126, 32.935061588,
+  37.586178159, 40.918719012, 43.327073281, 48.005150881, 49.773832478,
+  52.970321478, 56.446247697, 59.347044003, 60.831778525, 65.112544048,
+  67.079810529, 69.546401711, 72.067157674, 75.704690699, 77.144840069,
+  79.337375020, 82.910380854, 84.735492981, 87.425274613, 88.809111208,
+  92.491899271, 94.651344041, 95.870634228, 98.831194218, 101.317851006,
+];
+
+const canvas = document.getElementById('c');
+const Q = new URLSearchParams(location.search);
+const forcedTilt = Q.has('tilt') ? Q.get('tilt').split(',').map(Number) : null;
+const ctx = canvas.getContext('2d');
+const hud = document.getElementById('hud');
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+/* ---------- view / input: gyro tilt with pointer (touch, mouse) fallback ---------- */
+const tilt = { x: 0, y: 0 }, tiltTarget = { x: 0, y: 0 };
+let gyroActive = false;
+let zoom = 1, zoomTarget = 1;          // scroll-free zoom via wheel / pinch
+let pan = 0, panTarget = 0;            // vertical pan in t units
+let hover = null;                      // index of nearest zero to pointer
+const pointer = { x: -1e9, y: -1e9, inside: false };
+
+addEventListener('pointermove', e => {
+  pointer.x = e.clientX; pointer.y = e.clientY; pointer.inside = true;
+  if (!gyroActive) {
+    tiltTarget.x = clamp((e.clientX / innerWidth - 0.5) * 2, -1, 1);
+    tiltTarget.y = clamp((e.clientY / innerHeight - 0.5) * 2, -1, 1);
+  }
+});
+document.documentElement.addEventListener('pointerleave', () => { pointer.inside = false; if (!gyroActive) { tiltTarget.x = 0; tiltTarget.y = 0; } });
+
+// wheel: zoom along the line; drag with two? simple one-finger vertical drag pans when zoomed
+addEventListener('wheel', e => { zoomTarget = clamp(zoomTarget * Math.exp(-e.deltaY * 0.0015), 1, 6); }, { passive: true });
+let pinch0 = 0, zoom0 = 1, dragY = null, pan0 = 0;
+addEventListener('touchstart', e => {
+  if (e.touches.length === 2) { pinch0 = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY); zoom0 = zoomTarget; }
+  else if (e.touches.length === 1) { dragY = e.touches[0].clientY; pan0 = panTarget; }
+}, { passive: true });
+addEventListener('touchmove', e => {
+  if (e.touches.length === 2 && pinch0 > 0) {
+    const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+    zoomTarget = clamp(zoom0 * d / pinch0, 1, 6);
+  } else if (e.touches.length === 1 && dragY !== null && zoomTarget > 1.01) {
+    panTarget = pan0 + (e.touches[0].clientY - dragY) / innerHeight * T_SPAN / zoomTarget * 1.2;
+  }
+}, { passive: true });
+addEventListener('touchend', () => { dragY = null; pinch0 = 0; }, { passive: true });
+
+// gyro
+function listenGyro() {
+  let zero = null;
+  addEventListener('deviceorientation', e => {
+    if (e.gamma == null) return;
+    gyroActive = true;
+    zero ??= [e.gamma, e.beta];
+    tiltTarget.x = clamp((e.gamma - zero[0]) / 35, -1, 1);
+    tiltTarget.y = clamp((e.beta - zero[1]) / 35, -1, 1);
+  });
+}
+{
+  const D = window.DeviceOrientationEvent;
+  const touch = navigator.maxTouchPoints > 0 || 'ontouchstart' in window;
+  if (D && typeof D.requestPermission === 'function' && touch) {
+    // iOS 13+: permission must be requested from a user gesture
+    const b = document.createElement('button'); b.className = 'gyro'; b.textContent = 'gyro';
+    b.onclick = () => { D.requestPermission().then(r => { if (r === 'granted') listenGyro(); }).catch(() => {}); b.remove(); };
+    document.body.appendChild(b);
+  } else if (D && 'ontouchstart' in window) {
+    listenGyro();
+  }
+}
+
+/* ---------- geometry ---------- */
+const T_MIN = -4, T_MAX = 108, T_SPAN = T_MAX - T_MIN;
+const SIG_MIN = -0.9, SIG_MAX = 1.9;       // real axis range shown
+let W = 0, H = 0, dpr = 1;
+function resize() {
+  dpr = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+}
+addEventListener('resize', resize); resize();
+
+// layout: the critical strip is narrow; give it a generous share of the width but keep it a strip
+function layout() {
+  const portrait = H > W;
+  const top = 70, bottom = 76;          // room under the plane for the Re labels and the HUD
+  const plotH = H - top - bottom;
+  const stripPx = portrait ? Math.min(W * 0.42, plotH * 0.22) : Math.min(W * 0.22, plotH * 0.30);
+  const unit = stripPx;                          // pixels per unit of sigma (untilted)
+  const tUnit = plotH / T_SPAN * zoom;           // pixels per unit of t
+  const cx = portrait ? W * 0.36 : W * 0.40;
+  const cy = top + plotH / 2;
+  return { top, bottom, plotH, unit, tUnit, cx, cy };
+}
+
+// perspective projection of the plane (sigma, t) tilted by rx (about x axis) and ry (about y axis)
+function projector(L) {
+  const ry = tilt.x * 0.55, rx = -tilt.y * 0.45;
+  const cy_r = Math.cos(ry), sy_r = Math.sin(ry), cx_r = Math.cos(rx), sx_r = Math.sin(rx);
+  const tMid = (T_MIN + T_MAX) / 2 + pan;
+  const focal = 3.2;   // in units of the plane's half-height
+  return (sig, t, z = 0) => {
+    let x = (sig - 0.5) * L.unit;
+    let y = -(t - tMid) * L.tUnit;
+    // normalise depth scale to plane size
+    const S = L.plotH / 2;
+    let zz = z * S;
+    // rotate about y
+    let x1 = x * cy_r + zz * sy_r, z1 = -x * sy_r + zz * cy_r;
+    // rotate about x
+    let y2 = y * cx_r - z1 * sx_r, z2 = y * sx_r + z1 * cx_r;
+    const p = focal * S / (focal * S + z2);
+    return [L.cx + x1 * p, L.cy + y2 * p, p];
+  };
+}
+
+function line(P, a, b, steps = 24) {
+  ctx.beginPath();
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps;
+    const [x, y] = P(a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] || 0);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  }
+  ctx.stroke();
+}
+
+/* ---------- stars (background, parallax) ---------- */
+const stars = Array.from({ length: 220 }, () => ({ x: Math.random(), y: Math.random(), r: Math.random() * 1.1 + 0.2, a: Math.random() * 0.5 + 0.1, tw: Math.random() * 6.28 }));
+
+/* ---------- render ---------- */
+let last = performance.now(), fps = 0, frames = 0, acc = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  const time = now / 1000;
+  const k = 1 - Math.exp(-dt * 6);
+  if (forcedTilt) { tiltTarget.x = forcedTilt[0]; tiltTarget.y = forcedTilt[1]; }
+  tilt.x += (tiltTarget.x - tilt.x) * k; tilt.y += (tiltTarget.y - tilt.y) * k;
+  zoom += (zoomTarget - zoom) * k;
+  // clamp pan so the view stays on the line
+  const half = T_SPAN / (2 * zoom);
+  const mid = (T_MIN + T_MAX) / 2;
+  panTarget = clamp(panTarget, T_MIN + half - mid, T_MAX - half - mid);
+  pan += (panTarget - pan) * k;
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  // background
+  const bg = ctx.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.max(W, H) * 0.75);
+  bg.addColorStop(0, '#070a14'); bg.addColorStop(0.6, '#03050b'); bg.addColorStop(1, '#000');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  for (const s of stars) {
+    const px = s.x * W - tilt.x * 14, py = s.y * H - tilt.y * 14;
+    ctx.globalAlpha = s.a * (0.7 + 0.3 * Math.sin(time * 0.8 + s.tw));
+    ctx.fillStyle = '#cfd8ff';
+    ctx.beginPath(); ctx.arc(px, py, s.r, 0, 6.2832); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  const L = layout();
+  const P = projector(L);
+
+  // critical strip 0 <= Re s <= 1
+  ctx.beginPath();
+  [[0, T_MIN], [1, T_MIN], [1, T_MAX], [0, T_MAX]].forEach(([s, t], i) => { const [x, y] = P(s, t); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+  ctx.closePath();
+  const strip = ctx.createLinearGradient(...P(0, 0).slice(0, 2), ...P(1, 0).slice(0, 2));
+  strip.addColorStop(0, 'rgba(40,60,120,0.05)');
+  strip.addColorStop(0.5, 'rgba(90,120,200,0.13)');
+  strip.addColorStop(1, 'rgba(40,60,120,0.05)');
+  ctx.fillStyle = strip; ctx.fill();
+
+  // t grid every 10
+  ctx.lineWidth = 1;
+  ctx.font = '10px ui-monospace, monospace';
+  for (let t = 0; t <= 100; t += 10) {
+    ctx.strokeStyle = t === 0 ? 'rgba(200,210,255,0.28)' : 'rgba(160,180,255,0.09)';
+    line(P, [SIG_MIN, t], [SIG_MAX, t]);
+    let [lx, ly] = P(SIG_MIN, t);
+    lx -= 6;
+    if (lx < 30) lx = P(0, t)[0] - 8;          // narrow screens: tuck the t labels against the strip edge
+    ctx.fillStyle = 'rgba(190,200,240,0.45)'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    if (lx > 14) ctx.fillText(String(t), lx, ly);
+  }
+  // sigma lines: 0, 1 (strip edges), and the trivial boundary hints
+  for (const s of [0, 1]) {
+    ctx.strokeStyle = 'rgba(170,190,255,0.22)';
+    line(P, [s, T_MIN], [s, T_MAX], 40);
+  }
+  ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+  ctx.fillStyle = 'rgba(190,200,240,0.5)';
+  for (const [s, lab] of [[0, '0'], [1, '1']]) { const [x, y] = P(s, T_MIN); ctx.fillText('Re = ' + lab, x, y + 16); }
+
+  // THE LINE: Re s = 1/2, glowing
+  for (const [w, a, blur] of [[14, 0.05, 30], [6, 0.12, 16], [2.2, 0.55, 6], [1, 1, 0]]) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,236,190,' + a + ')';
+    ctx.lineWidth = w; ctx.shadowColor = 'rgba(255,214,140,0.9)'; ctx.shadowBlur = blur;
+    line(P, [0.5, T_MIN], [0.5, T_MAX], 60);
+    ctx.restore();
+  }
+  { const [x, y] = P(0.5, T_MIN); ctx.fillStyle = 'rgba(255,230,180,0.85)'; ctx.textAlign = 'center'; ctx.textBaseline = 'bottom'; ctx.fillText('Re = 1/2', x, y + 16); }
+
+  // zeros: beads of light on the line, with horizontal "strings" across the strip
+  hover = null; let best = 22;
+  const pts = [];
+  for (let i = 0; i < ZEROS.length; i++) {
+    const t = ZEROS[i];
+    const [x, y, p] = P(0.5, t);
+    if (y < -40 || y > H + 40) continue;
+    ctx.strokeStyle = 'rgba(255,220,160,0.16)'; ctx.lineWidth = 1;
+    line(P, [0, t], [1, t], 6);
+    const pulse = 0.85 + 0.15 * Math.sin(time * 1.3 + i * 0.7);
+    const R = 16 * p * pulse;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, R);
+    g.addColorStop(0, 'rgba(255,250,235,0.95)');
+    g.addColorStop(0.18, 'rgba(255,214,140,0.55)');
+    g.addColorStop(0.5, 'rgba(255,170,90,0.12)');
+    g.addColorStop(1, 'rgba(255,150,80,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, R, 0, 6.2832); ctx.fill();
+    ctx.fillStyle = '#fffaf0'; ctx.beginPath(); ctx.arc(x, y, 1.8 * p, 0, 6.2832); ctx.fill();
+    if (pointer.inside) {
+      const d = Math.hypot(pointer.x - x, pointer.y - y);
+      if (d < best) { best = d; hover = i; }
+    }
+    const [ex, ey] = P(1.0, t);
+    pts.push({ i, x, y, ex, ey });
+  }
+  // label ladder: sorted top to bottom, spaced at least labelGap apart, kept inside the plot
+  pts.sort((a, b) => a.y - b.y);
+  const labelGap = Math.min(15, (H - L.top - L.bottom) / Math.max(1, pts.length - 1) * 0.98);
+  const lab = pts.map(q => q.y);
+  for (let j = 1; j < lab.length; j++) lab[j] = Math.max(lab[j], lab[j - 1] + labelGap);
+  const over = lab.length ? lab[lab.length - 1] - (H - L.bottom + 10) : 0;
+  if (over > 0) for (let j = 0; j < lab.length; j++) lab[j] -= over;
+  for (let j = lab.length - 2; j >= 0; j--) lab[j] = Math.min(lab[j], lab[j + 1] - labelGap);
+  const under = lab.length ? L.top - 10 - lab[0] : 0;
+  if (under > 0) for (let j = 0; j < lab.length; j++) lab[j] += under;
+  const labelX = Math.max(...pts.map(q => q.ex), 0) + (W > H ? 70 : 46);
+  ctx.font = '11px ui-monospace, monospace';
+  pts.forEach((q, j) => {
+    const ly = lab[j], hot = hover === q.i;
+    const elbow = labelX - 18;
+    ctx.strokeStyle = hot ? 'rgba(255,230,180,0.75)' : 'rgba(255,225,170,0.20)';
+    ctx.lineWidth = hot ? 1.2 : 1;
+    ctx.beginPath(); ctx.moveTo(q.ex + 3, q.ey); ctx.lineTo(elbow, ly); ctx.lineTo(labelX - 6, ly); ctx.stroke();
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.font = (hot ? '600 ' : '') + '11px ui-monospace, monospace';
+    ctx.fillStyle = hot ? '#fff4dc' : 'rgba(235,225,205,0.74)';
+    ctx.fillText(String(q.i + 1).padStart(2, ' ') + '  ' + ZEROS[q.i].toFixed(9), labelX, ly);
+  });
+
+  // highlight ring around hovered zero
+  if (hover !== null) {
+    const [x, y] = P(0.5, ZEROS[hover]);
+    ctx.strokeStyle = 'rgba(255,240,210,0.8)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(x, y, 11 + 2 * Math.sin(time * 3), 0, 6.2832); ctx.stroke();
+  }
+
+  // vignette
+  const vg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.45, W / 2, H / 2, Math.max(W, H) * 0.8);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.55)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+
+  acc += dt; frames++;
+  if (acc >= 0.5) {
+    fps = frames / acc; acc = 0; frames = 0;
+    const src = gyroActive ? 'gyro' : 'pointer';
+    hud.textContent = hover !== null
+      ? 'zero #' + (hover + 1) + '  \u00b7  \u03c1 = 1/2 + ' + ZEROS[hover].toFixed(9) + ' i'
+      : 'the line  \u00b7  tilt: ' + src + (zoom > 1.01 ? '  \u00b7  ' + zoom.toFixed(1) + '\u00d7' : '');
+  }
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
