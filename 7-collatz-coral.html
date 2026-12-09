@@ -1,0 +1,767 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#010208">
+<title>Collatz coral</title>
+<link rel="icon" href="data:,">
+<style>
+  :root{--fg:#d9ecf7;--dim:#7f9db3;--ui:rgba(2,8,20,.58);--line:rgba(150,200,255,.18);--acc:#5fd0ff}
+  html,body{margin:0;background:#010208;overscroll-behavior:none}
+  body{font:13px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;color:var(--fg)}
+  canvas{position:fixed;left:0;top:0;width:100vw;height:100vh;height:100dvh;display:block}
+  #labels{pointer-events:none}
+  #title{position:fixed;left:16px;top:14px;pointer-events:none;text-shadow:0 0 12px rgba(0,0,0,.35)}
+  #title b{font-weight:500;font-size:14px;letter-spacing:.05em}
+  #readout{color:var(--dim);font-variant-numeric:tabular-nums;margin-top:2px}
+  #ui{position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));display:flex;flex-direction:column;align-items:flex-start;gap:8px;pointer-events:none}
+  #ui>*{pointer-events:auto}
+  #bar{display:flex;gap:6px;flex-wrap:wrap}
+  button{font:inherit;color:var(--fg);background:var(--ui);border:1px solid var(--line);border-radius:999px;padding:6px 12px;-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);cursor:pointer;touch-action:manipulation}
+  button:hover{border-color:var(--acc)}
+  button[aria-pressed=true]{border-color:var(--acc)}
+  #panel{display:none;background:var(--ui);border:1px solid var(--line);border-radius:12px;padding:8px 12px 12px;-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);width:min(272px,100%);box-sizing:border-box}
+  #panel.open{display:block}
+  .row{display:grid;grid-template-columns:64px 1fr 40px;align-items:center;gap:8px;margin:6px 0}
+  .row span:last-child{text-align:right;color:var(--dim);font-variant-numeric:tabular-nums}
+  input[type=range]{width:100%;margin:0;accent-color:var(--acc)}
+  .chips{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:10px}
+  .chip{height:34px;border-radius:8px;padding:0;font-size:10px;line-height:1.1;display:flex;align-items:flex-end;justify-content:center;padding-bottom:3px;color:#fff;text-shadow:0 1px 3px #000a;border:1px solid var(--line)}
+  .chip[aria-pressed=true]{outline:2px solid var(--acc);outline-offset:1px}
+  #about{display:none;background:var(--ui);border:1px solid var(--line);border-radius:12px;padding:12px 14px;-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);max-width:34rem;box-sizing:border-box;max-height:46vh;overflow:auto}
+  #about.open{display:block}
+  #about p{margin:0 0 8px}
+  #about p:last-child{margin:0;color:var(--dim)}
+  #note{color:var(--dim);font-size:12px;min-height:1em}
+  .hide{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="labels"></canvas>
+<div id="title"><b>Collatz coral</b><div id="readout"></div></div>
+<div id="ui">
+  <div id="about" role="region" aria-label="About this piece">
+    <p>Pick any positive whole number. If it is even, halve it. If it is odd, triple it and add 1. Repeat. The Collatz conjecture (Lothar Collatz, 1937) says every starting number eventually reaches 1. Nobody has proved it.</p>
+    <p>Here each number's journey is drawn backwards, from 1 outward. A halving step bends one way and a 3n+1 step bends the other, with each step a little shorter than the last. Paths that meet share the rest of their route, so all of them grow into one branching tree. Thicker branches are shared by more of the numbers on screen.</p>
+    <p>Scroll to zoom out from the first few dozen numbers to hundreds of thousands. Move the pointer, or tilt your phone, and the coral sways like it is in a current.</p>
+    <p id="ex"></p>
+  </div>
+  <div id="panel">
+    <div class="row"><span>Even turn</span><input id="rE" type="range" min="0" max="40" step="0.5"><span id="vE"></span></div>
+    <div class="row"><span>Odd turn</span><input id="rO" type="range" min="0" max="40" step="0.5"><span id="vO"></span></div>
+    <div class="chips" id="chips"></div>
+  </div>
+  <div id="note"></div>
+  <div id="bar">
+    <button id="bGrow">Grow</button>
+    <button id="bTune" aria-pressed="false">Tune</button>
+    <button id="bTilt">Tilt</button>
+    <button id="bAbout" aria-pressed="false">What am I looking at?</button>
+  </div>
+</div>
+<script>
+/* Collatz coral. One self-contained file, no libraries, no network, opens from disk.
+   Every n follows n -> n/2 (even) or 3n+1 (odd) until it reaches 1. The path of each n is drawn
+   backwards from 1 as a branch. The paths merge, because the rule is deterministic, so the union
+   of all paths is a single tree. Even steps turn one way, odd steps the other, each step a bit shorter.
+
+   URL switches (same spirit as the other mathkit pieces):
+     ?p=0.5   hold a scroll position     ?t=3     hold time (no intro growth)
+     ?hud=0   hide title and controls    ?embed   be driven by a host page
+     ?c2d     force the canvas 2D fallback    ?max=50000  cap the number of integers
+     ?pal=gold  abyss | bio | ink | gold
+   Host page message (as in the other pieces): {type:'mathkit', progress, pointer:[x,y], tilt:[x,y], down, opacity} */
+const CONFIG = {
+  minNumbers: 36,          // integers drawn at the top of the page
+  maxNumbers: 300000,      // ... and at the bottom, on a desktop GPU
+  maxNumbersPhone: 40000,  // lower on phones
+  maxNumbers2d: 3000,      // canvas 2D fallback is slow, keep it small
+  evenDeg: 9.5,            // turn per even step, degrees (left)
+  oddDeg: 19,              // turn per odd step, degrees (right)
+  taper: 0.982,            // each step is this much shorter than the one before
+  widthTop: 22,            // fattest line at the top, px
+  widthBottom: 0.9,        // and at the bottom
+  labelCount: 36,          // numbers that get a printed label near the top
+  swayAmp: 1,
+  growSeconds: 5.5,
+  palette: 'abyss',
+  maxDpr: 2, smoothing: 9, scrollLength: 800,
+  genBudgetMs: 6,
+};
+
+(() => {
+'use strict';
+const Q = new URLSearchParams(location.search);
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+const $ = id => document.getElementById(id);
+const embed = Q.has('embed');
+const forcedP = Q.has('p') ? clamp(+Q.get('p') || 0, 0, 1) : null;
+const heldT = Q.has('t') ? (+Q.get('t') || 0) : null;
+const phone = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+  (matchMedia('(pointer: coarse)').matches && Math.max(innerWidth, innerHeight) < 1100);
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const dprCap = phone ? Math.min(CONFIG.maxDpr, 1.5) : CONFIG.maxDpr;
+
+if (Q.has('hud') && Q.get('hud') === '0') { $('title').classList.add('hide'); $('ui').classList.add('hide'); }
+
+/* ---------- palettes ---------- */
+const PAL = {
+  abyss: { name: 'Abyss', bg: [0.004, 0.010, 0.030], c: [[0.03, 0.16, 0.60], [0.08, 0.60, 0.88], [0.72, 0.98, 1.0]], add: 1, int: 0.95, exp: 1.0, hot: 0.45, glow: 1.0,
+    ui: ['#d9ecf7', '#7f9db3', 'rgba(2,8,20,.58)', 'rgba(150,200,255,.18)', '#5fd0ff'] },
+  bio: { name: 'Bioluminescent', bg: [0.004, 0.012, 0.018], c: [[0.0, 0.85, 0.62], [0.38, 0.30, 1.0], [1.0, 0.22, 0.72]], add: 1, int: 0.95, exp: 1.0, hot: 0.40, glow: 1.1,
+    ui: ['#dcfbf0', '#7fb3a6', 'rgba(1,12,14,.58)', 'rgba(120,255,210,.18)', '#4dffc4'] },
+  ink: { name: 'Ink', bg: [0.94, 0.92, 0.87], c: [[0.07, 0.06, 0.07], [0.22, 0.12, 0.14], [0.66, 0.10, 0.07]], add: 0, int: 0.9, hot: 0, glow: 0.0,
+    ui: ['#1b1714', '#6d655a', 'rgba(244,240,230,.72)', 'rgba(0,0,0,.2)', '#8c2a1c'] },
+  gold: { name: 'Gold', bg: [0.012, 0.007, 0.003], c: [[0.50, 0.22, 0.02], [1.0, 0.64, 0.13], [1.0, 0.94, 0.70]], add: 1, int: 0.95, exp: 1.0, hot: 0.50, glow: 1.0,
+    ui: ['#f6e7c8', '#b09a6e', 'rgba(14,8,2,.58)', 'rgba(255,200,110,.2)', '#ffb84a'] },
+};
+let palKey = PAL[Q.get('pal')] ? Q.get('pal') : CONFIG.palette;
+
+/* ---------- renderer choice ---------- */
+const glCanvas = $('gl');
+let gl = null;
+if (!Q.has('c2d')) {
+  try { gl = glCanvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' }); } catch (e) { gl = null; }
+}
+let ctx2d = null, c2dCanvas = null;
+const N_MAX = Q.has('max') ? clamp(parseInt(Q.get('max'), 10) || 1000, 100, 1000000)
+  : !gl ? CONFIG.maxNumbers2d : phone ? CONFIG.maxNumbersPhone : CONFIG.maxNumbers;
+const N_MIN = CONFIG.minNumbers;
+
+/* ---------- the Collatz rule, and the tree of all paths ---------- */
+const next = v => (v % 2 === 0 ? v / 2 : 3 * v + 1);
+function collatzSteps(n) { let s = 0; while (n !== 1) { n = next(n); s++; } return s; }
+
+const K = 200;                         // log-spaced checkpoints from N_MIN to N_MAX (camera fit)
+const ratio = N_MAX / N_MIN;
+const Nk = k => N_MIN * Math.pow(ratio, k / (K - 1));
+const ckCount = new Int32Array(K).fill(-1);   // node count after inserting floor(Nk) numbers
+let kReady = 0;
+
+const DENSE = Math.min(N_MAX * 8 + 16, 1 << 24);
+const dense = new Int32Array(DENSE);          // value -> node index + 1
+const bigMap = new Map();                      // values >= DENSE
+const nodeAtN = new Int32Array(N_MAX + 1);
+const countAtN = new Int32Array(N_MAX + 1);
+
+const T = { cap: 0, count: 0, posValid: 0 };
+const lenTab = new Float64Array(4096);
+for (let d = 0; d < lenTab.length; d++) lenTab[d] = Math.pow(CONFIG.taper, d);
+const LOGMAX = Math.log1p(N_MAX);
+let glRealloc = true;
+
+function allocArrays(cap) {
+  const re = (old, Ctor, per) => { const a = new Ctor(cap * per); if (old) a.set(old.subarray(0, Math.min(old.length, a.length))); return a; };
+  T.par = re(T.par, Int32Array, 1); T.depth = re(T.depth, Uint16Array, 1); T.even = re(T.even, Uint8Array, 1);
+  T.val = re(T.val, Float64Array, 1); T.px = re(T.px, Float64Array, 1); T.py = re(T.py, Float64Array, 1); T.ang = re(T.ang, Float64Array, 1);
+  T.seg = re(T.seg, Float32Array, 4); T.meta = re(T.meta, Float32Array, 4);
+  T.cnt = new Float32Array(cap); T.wt = re(T.wt, Float32Array, 1);
+  T.cap = cap; glRealloc = true;
+}
+allocArrays(Math.ceil(N_MAX * 3.2) + 64);
+
+function reg(v, i) { if (v < DENSE) dense[v] = i + 1; else bigMap.set(v, i); }
+function find(v) { return v < DENSE ? dense[v] - 1 : (bigMap.has(v) ? bigMap.get(v) : -1); }
+function addNode(v, p, n) {
+  if (T.count >= T.cap) allocArrays(Math.ceil(T.cap * 1.5));
+  const i = T.count++;
+  const d = T.depth[p] + 1, ev = v % 2 === 0 ? 1 : 0;
+  T.par[i] = p; T.val[i] = v; T.depth[i] = d; T.even[i] = ev;
+  const m = 4 * i; T.meta[m] = d; T.meta[m + 1] = Math.log1p(n) / LOGMAX; T.meta[m + 2] = ev; T.meta[m + 3] = n;
+  reg(v, i);
+  return i;
+}
+// root: the number 1
+T.par[0] = -1; T.val[0] = 1; T.ang[0] = Math.PI / 2; T.count = 1; T.posValid = 1; reg(1, 0);
+nodeAtN[1] = 0; countAtN[1] = 1;
+const stack = new Float64Array(8192);
+let nBuilt = 1;
+
+function insertNumber(n) {
+  let v = n, k = 0, p;
+  for (;;) {
+    const f = find(v);
+    if (f >= 0) { p = f; break; }
+    stack[k++] = v;
+    v = next(v);
+  }
+  for (let j = k - 1; j >= 0; j--) p = addNode(stack[j], p, n);
+  nodeAtN[n] = find(n);
+  countAtN[n] = T.count;
+  nBuilt = n;
+}
+function generate(budgetMs) {
+  const t0 = performance.now();
+  while (nBuilt < N_MAX) {
+    for (let c = 0; c < 256 && nBuilt < N_MAX; c++) {
+      insertNumber(nBuilt + 1);
+      while (kReady < K && Math.floor(Nk(kReady)) <= nBuilt) { ckCount[kReady] = countAtN[Math.floor(Nk(kReady))]; kReady++; }
+    }
+    if (performance.now() - t0 > budgetMs) break;
+  }
+  snapReady();
+}
+
+/* positions: computed lazily, parents always have a smaller index than their children */
+const bb = { minX: new Float64Array(K), maxX: new Float64Array(K), minY: new Float64Array(K), maxY: new Float64Array(K), maxD: new Float64Array(K) };
+const run = { minX: 0, maxX: 0, minY: 0, maxY: 0, maxD: 0, nextK: 0 };
+let segLo = 1, segHi = 1, metaUp = 0;
+const turn = { even: CONFIG.evenDeg, odd: CONFIG.oddDeg };
+function snap(k) { bb.minX[k] = run.minX; bb.maxX[k] = run.maxX; bb.minY[k] = run.minY; bb.maxY[k] = run.maxY; bb.maxD[k] = run.maxD; }
+function snapReady() {
+  while (run.nextK < kReady && ckCount[run.nextK] <= T.posValid) snap(run.nextK++);
+}
+function resetPositions() {
+  posVersion++;
+  T.posValid = 1; run.minX = run.maxX = run.minY = run.maxY = 0; run.maxD = 0; run.nextK = 0; segLo = 1; segHi = 1;
+}
+function ensurePos(needed) {
+  needed = Math.min(needed, T.count);
+  if (needed <= T.posValid) return;
+  const E = turn.even * Math.PI / 180, O = turn.odd * Math.PI / 180;
+  const { par, even, depth, px, py, ang, seg } = T;
+  let { minX, maxX, minY, maxY, maxD } = run;
+  for (let i = T.posValid; i < needed; i++) {
+    const p = par[i];
+    const a = ang[p] + (even[i] ? E : -O);
+    ang[i] = a;
+    const L = lenTab[Math.min(depth[i], 4095)];
+    const x = px[p] + L * Math.cos(a), y = py[p] + L * Math.sin(a);
+    px[i] = x; py[i] = y;
+    const s = 4 * i; seg[s] = px[p]; seg[s + 1] = py[p]; seg[s + 2] = x; seg[s + 3] = y;
+    if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (depth[i] > maxD) maxD = depth[i];
+    run.minX = minX; run.maxX = maxX; run.minY = minY; run.maxY = maxY; run.maxD = maxD;
+    T.posValid = i + 1;
+    while (run.nextK < kReady && ckCount[run.nextK] <= i + 1) snap(run.nextK++);
+  }
+  segHi = Math.max(segHi, needed);
+}
+
+/* weights: how many of the numbers on screen pass through each node, shown as thickness */
+let wState = { N: 0 };
+function reweight(N) {
+  const c = countAtN[N];
+  const { cnt, par, val, wt } = T;
+  for (let i = 0; i < c; i++) cnt[i] = val[i] <= N ? 1 : 0;
+  for (let i = c - 1; i > 0; i--) cnt[par[i]] += cnt[i];
+  const norm = 1 / Math.log1p(cnt[0]);
+  for (let i = 0; i < c; i++) wt[i] = Math.log1p(cnt[i]) * norm;
+  wState = { N, c, dirty: true };
+}
+
+/* ---------- self check: the tree really holds Collatz paths ---------- */
+const check = { ok: null, checked: 0, steps27: 0, peak27: 0, msg: '' };
+function verifyTree() {
+  let bad = 0, checked = 0;
+  const stride = Math.max(1, Math.floor(nBuilt / 60000));
+  for (let n = 2; n <= nBuilt; n += (n < 20000 ? 1 : stride)) {
+    const i = nodeAtN[n];
+    if (T.val[i] !== n || T.depth[i] !== collatzSteps(n) || T.val[T.par[i]] !== next(n)) { bad++; if (bad < 4) console.warn('collatz-coral: mismatch at', n); }
+    if (n !== 1 && T.even[i] !== (n % 2 === 0 ? 1 : 0)) bad++;
+    checked++;
+  }
+  const i27 = nodeAtN[27];
+  check.steps27 = T.depth[i27];
+  let peak = 0; for (let i = i27; i >= 0; i = T.par[i]) peak = Math.max(peak, T.val[i]);
+  check.peak27 = peak;
+  if (collatzSteps(27) !== 111 || T.depth[i27] !== 111) bad++;
+  check.ok = bad === 0; check.checked = checked;
+  check.msg = 'verified ' + checked + ' paths against the rule' + (bad ? ', ' + bad + ' MISMATCHES' : '') + '; 27 -> ' + T.depth[i27] + ' steps';
+  (bad ? console.warn : console.info)('collatz-coral: ' + check.msg);
+  $('ex').textContent = 'From this very tree: 27 takes ' + check.steps27 + ' steps to reach 1, climbing as high as ' + peak.toLocaleString('en-US') + ' on the way.';
+}
+
+/* ---------- input: scroll -> progress, pointer + gyro -> lean ---------- */
+const target = { progress: forcedP ?? 0, pointer: [0, 0], down: 0, tilt: [0, 0], opacity: 1 };
+const now = JSON.parse(JSON.stringify(target));
+const toUv = (x, y) => { const m = Math.min(innerWidth, innerHeight); return [(2 * x - innerWidth) / m, (innerHeight - 2 * y) / m]; };
+const release = () => { target.down = 0; target.pointer = [0, 0]; };
+if (!embed) {
+  const spacer = document.createElement('div');
+  spacer.style.height = CONFIG.scrollLength + 'vh';
+  document.body.appendChild(spacer);
+  const onScroll = () => {
+    if (forcedP !== null) return;
+    const max = document.documentElement.scrollHeight - innerHeight;
+    target.progress = max > 0 ? clamp(scrollY / max, 0, 1) : 0;
+  };
+  addEventListener('scroll', onScroll, { passive: true });
+  addEventListener('resize', onScroll);
+  onScroll();
+  addEventListener('pointermove', e => { if (e.pointerType !== 'touch') target.pointer = toUv(e.clientX, e.clientY); });
+  addEventListener('pointerdown', e => { if (e.pointerType !== 'touch') target.down = 1; });
+  addEventListener('pointerup', e => { if (e.pointerType !== 'touch') target.down = 0; });
+  document.documentElement.addEventListener('pointerleave', release);
+  const touch = e => { const t = e.touches[0]; if (t) { target.pointer = toUv(t.clientX, t.clientY); target.down = 1; } };
+  addEventListener('touchstart', touch, { passive: true });
+  addEventListener('touchmove', touch, { passive: true });
+  addEventListener('touchend', release, { passive: true });
+  addEventListener('touchcancel', release, { passive: true });
+}
+addEventListener('message', e => {
+  const d = e.data;
+  if (e.source !== parent || !d || d.type !== 'mathkit') return;
+  for (const k of ['progress', 'down', 'opacity']) if (Number.isFinite(d[k])) target[k] = clamp(d[k], 0, 1);
+  for (const k of ['pointer', 'tilt']) if (Array.isArray(d[k]) && d[k].every(Number.isFinite)) target[k] = [d[k][0], d[k][1]];
+});
+let gyroOn = false, gyroSeen = false;
+function setNote(s) { $('note').textContent = s || ''; }
+function enableGyro() {
+  if (gyroOn) return;
+  const listen = () => {
+    gyroOn = true; setNote('Tilt on. The pointer still works too.'); $('bTilt').setAttribute('aria-pressed', 'true');
+    let zero = null;
+    addEventListener('deviceorientation', e => {
+      if (e.gamma == null || e.beta == null) return;
+      gyroSeen = true;
+      zero = zero || [e.gamma, e.beta];
+      target.tilt = [clamp((e.gamma - zero[0]) / 35, -1, 1), clamp(-(e.beta - zero[1]) / 35, -1, 1)];
+    });
+    setTimeout(() => { if (!gyroSeen) { setNote('No motion sensor here, using the pointer.'); $('bTilt').setAttribute('aria-pressed', 'false'); } }, 1600);
+  };
+  const D = window.DeviceOrientationEvent;
+  if (!D) { setNote('No motion sensor here, using the pointer.'); return; }
+  if (typeof D.requestPermission === 'function') {   // iOS: must come from a tap
+    D.requestPermission().then(r => { if (r === 'granted') listen(); else setNote('Motion access was declined, using the pointer.'); })
+      .catch(() => setNote('Motion access was not available, using the pointer.'));
+  } else listen();
+}
+
+/* ---------- GL ---------- */
+const VS = [
+'#version 300 es',
+'precision highp float;',
+'layout(location=0) in vec4 aSeg;',
+'layout(location=1) in vec4 aMeta;',
+'layout(location=2) in float aW;',
+'uniform vec2 uRes; uniform vec2 uCenter; uniform vec2 uRot; uniform float uScale; uniform float uN; uniform float uGrow; uniform float uTime;',
+'uniform vec2 uLean; uniform float uAgit; uniform float uSwayAmp; uniform vec2 uRootV;',
+'uniform float uWidth; uniform float uMinW; uniform float uGlow; uniform float uInt;',
+'uniform vec3 uC0; uniform vec3 uC1; uniform vec3 uC2;',
+'out float vS; out float vLen; out float vAcross; out float vHalf; out float vGlowR; out vec4 vCI;',
+'vec2 toView(vec2 w) { vec2 d = (w - uCenter) * uScale; return vec2(uRot.x*d.x - uRot.y*d.y, uRot.y*d.x + uRot.x*d.y); }',
+'vec2 sway(vec2 v) {',
+'  float m = 0.5 * min(uRes.x, uRes.y);',
+'  float d = length(v - uRootV) / m;',
+'  float w = smoothstep(0.0, 1.5, d);',
+'  vec2 u = v / m;',
+'  vec2 s = vec2(sin(uTime*0.55 + u.y*1.7 + u.x*0.6), cos(uTime*0.47 + u.x*1.5 - u.y*0.4)) * 0.012 * uSwayAmp;',
+'  s += vec2(sin(d*6.0 - uTime*2.2), cos(d*5.0 - uTime*1.9)) * 0.014 * uAgit * uSwayAmp;',
+'  s += uLean * 0.09;',
+'  return v + s * w * m;',
+'}',
+'void main() {',
+'  float cx = float(gl_VertexID >> 1), cy = float(gl_VertexID & 1) * 2.0 - 1.0;',
+'  float depth = aMeta.x;',
+'  float t = clamp(uGrow - (depth - 1.0), 0.0, 1.0);',
+'  float fade = clamp((uN - aMeta.w) / (0.05 * uN + 2.0), 0.0, 1.0);',
+'  if (t <= 0.0 || fade <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }',
+'  vec2 v0 = sway(toView(aSeg.xy));',
+'  vec2 v1 = sway(toView(mix(aSeg.xy, aSeg.zw, t)));',
+'  vec2 dv = v1 - v0; float len = length(dv);',
+'  vec2 dir = len > 1e-4 ? dv / len : vec2(1.0, 0.0);',
+'  vec2 nrm = vec2(-dir.y, dir.x);',
+'  float wpx = max(uWidth * (0.2 + 0.8 * aW) * mix(0.45, 1.0, fade), uMinW);',
+'  float half_ = 0.5 * wpx;',
+'  float glowR = (half_ * 1.2 + 2.0) * uGlow;',
+'  float pad = half_ + glowR + 1.5;',
+'  float ext = max(half_ + 1.0, 0.5 * len);',
+'  float s = cx * (len + 2.0 * ext) - ext;',
+'  vec2 pos = v0 + dir * s + nrm * cy * pad;',
+'  gl_Position = vec4(pos / (0.5 * uRes), 0.0, 1.0);',
+'  vS = s; vLen = len; vAcross = cy * pad; vHalf = half_; vGlowR = glowR;',
+'  float key = 1.0 - exp(-depth / 90.0);',
+'  float k = clamp(0.7 * key + 0.3 * aMeta.y + (aMeta.z > 0.5 ? -0.03 : 0.03), 0.0, 1.0);',
+'  vec3 col = k < 0.5 ? mix(uC0, uC1, k * 2.0) : mix(uC1, uC2, (k - 0.5) * 2.0);',
+'  float front = uGrow < 1.0e4 ? exp(-abs(uGrow - depth) * 0.25) : 0.0;',
+'  col *= 1.0 + 1.6 * front;',
+'  float inten = uInt * fade * (0.55 + 0.45 * aW) * (1.0 + 1.5 * front);',
+'  vCI = vec4(col, inten);',
+'}'].join('\n');
+const FS = [
+'#version 300 es',
+'precision highp float;',
+'in float vS; in float vLen; in float vAcross; in float vHalf; in float vGlowR; in vec4 vCI;',
+'uniform float uHot; uniform float uGlowAmt; uniform float uAdd;',
+'out vec4 o;',
+'void main() {',
+'  float dx = max(max(-vS, 0.0), vS - vLen);',
+'  float ac = uAdd > 0.5 ? abs(vAcross) : length(vec2(dx, vAcross));',
+'  float r = max(vLen * 0.5, 0.01);',
+'  float along = min(clamp(0.5 + vS / (2.0 * r), 0.0, 1.0), clamp(0.5 + (vLen - vS) / (2.0 * r), 0.0, 1.0));',
+'  if (uAdd < 0.5) along = 1.0;',
+'  float core = 1.0 - smoothstep(vHalf - 0.75, vHalf + 0.75, ac);',
+'  float g = max(ac - vHalf, 0.0) / max(vGlowR, 0.5);',
+'  float glow = exp(-g * g * 3.5) * uGlowAmt;',
+'  float a = (core + glow * 0.5 * (1.0 - core)) * vCI.a * along;',
+'  vec3 col = mix(vCI.rgb, vec3(1.0), core * uHot);',
+'  o = vec4(col * a, a);',
+'}'].join('\n');
+
+const TM_VS = [
+'#version 300 es',
+'void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }'].join('\n');
+const TM_FS = [
+'#version 300 es',
+'precision highp float;',
+'uniform sampler2D uTex; uniform vec3 uBg; uniform float uExp; uniform float uHotTM;',
+'out vec4 o;',
+'float hash12(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }',
+'void main() {',
+'  vec3 c = texelFetch(uTex, ivec2(gl_FragCoord.xy), 0).rgb * uExp;',
+'  float L = dot(c, vec3(0.2126, 0.7152, 0.0722));',
+'  vec3 m = c / (1.0 + L * 0.85);',          // Reinhard on luminance: keeps hue, never blows out to a flat white
+'  float hot = uHotTM * smoothstep(0.7, 5.0, L);',
+'  m = mix(m, vec3(max(m.r, max(m.g, m.b))), hot);',
+'  m = pow(m, vec3(0.9));',
+'  o = vec4(uBg + (1.0 - uBg) * m + (hash12(gl_FragCoord.xy) - 0.5) / 255.0, 1.0);',
+'}'].join('\n');
+let tm = null, fbo = null, fboTex = null, fboW = 0, fboH = 0, floatOK = false;
+function initTM() {
+  if (!(gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float'))) return;
+  const sh = (type, src) => { const x = gl.createShader(type); gl.shaderSource(x, src); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(x)); return x; };
+  const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, TM_VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, TM_FS)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  tm = { p, uTex: gl.getUniformLocation(p, 'uTex'), uBg: gl.getUniformLocation(p, 'uBg'), uExp: gl.getUniformLocation(p, 'uExp'), uHot: gl.getUniformLocation(p, 'uHotTM'), vao: gl.createVertexArray() };
+  floatOK = true;
+}
+function ensureFbo() {
+  if (fbo && fboW === W && fboH === H) return true;
+  if (fbo) { gl.deleteFramebuffer(fbo); gl.deleteTexture(fboTex); }
+  fboTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, fboTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, W, H, 0, gl.RGBA, gl.HALF_FLOAT, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, fboTex, 0);
+  const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  fboW = W; fboH = H;
+  if (!ok) { floatOK = false; console.warn('collatz-coral: float framebuffer incomplete, drawing directly.'); }
+  return ok;
+}
+let prog, U = {}, vao, bufSeg, bufMeta, bufW;
+function initGL() {
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+  prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  const n = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) { const u = gl.getActiveUniform(prog, i); U[u.name] = gl.getUniformLocation(prog, u.name); }
+  vao = gl.createVertexArray(); bufSeg = gl.createBuffer(); bufMeta = gl.createBuffer(); bufW = gl.createBuffer();
+  gl.bindVertexArray(vao);
+  const attr = (loc, buf, size) => { gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0); gl.vertexAttribDivisor(loc, 1); };
+  attr(0, bufSeg, 4); attr(1, bufMeta, 4); attr(2, bufW, 1);
+  gl.bindVertexArray(null);
+}
+function syncBuffers() {
+  if (glRealloc) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufSeg); gl.bufferData(gl.ARRAY_BUFFER, T.cap * 16, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufMeta); gl.bufferData(gl.ARRAY_BUFFER, T.cap * 16, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufW); gl.bufferData(gl.ARRAY_BUFFER, T.cap * 4, gl.DYNAMIC_DRAW);
+    glRealloc = false; segLo = 1; metaUp = 0; if (wState.c) wState.dirty = true;
+  }
+  if (segHi > segLo) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufSeg);
+    gl.bufferSubData(gl.ARRAY_BUFFER, segLo * 16, T.seg.subarray(segLo * 4, segHi * 4));
+    segLo = segHi;
+  }
+  if (T.count > metaUp) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufMeta);
+    gl.bufferSubData(gl.ARRAY_BUFFER, metaUp * 16, T.meta.subarray(metaUp * 4, T.count * 4));
+    metaUp = T.count;
+  }
+  if (wState.dirty) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, bufW);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, T.wt.subarray(0, wState.c));
+    wState.dirty = false;
+  }
+}
+
+/* ---------- canvas 2D fallback ---------- */
+function initC2D() {
+  glCanvas.classList.add('hide');
+  c2dCanvas = document.createElement('canvas'); c2dCanvas.id = 'c2d';
+  document.body.insertBefore(c2dCanvas, $('labels'));
+  ctx2d = c2dCanvas.getContext('2d');
+}
+const rampJS = (c, k) => k < 0.5 ? c[0].map((v, i) => v + (c[1][i] - v) * k * 2) : c[1].map((v, i) => v + (c[2][i] - v) * (k - 0.5) * 2);
+function draw2d(f) {
+  const pal = PAL[palKey], W = c2dCanvas.width, H = c2dCanvas.height;
+  ctx2d.globalCompositeOperation = 'source-over';
+  ctx2d.fillStyle = 'rgb(' + pal.bg.map(v => Math.round(v * 255)).join(',') + ')';
+  ctx2d.fillRect(0, 0, W, H);
+  ctx2d.globalCompositeOperation = pal.add ? 'lighter' : 'source-over';
+  ctx2d.lineCap = 'round';
+  const colors = []; for (let q = 0; q < 24; q++) colors.push(rampJS(pal.c, q / 23).map(v => Math.round(clamp(v, 0, 1) * 255)).join(','));
+  const { seg, meta, wt, depth, even } = T;
+  const passes = f.count > 4000 ? [1] : [2.6, 1];
+  for (const pass of passes) {
+    for (let i = 1; i < f.count; i++) {
+      const dpt = meta[4 * i];
+      const t = clamp(f.grow - (dpt - 1), 0, 1); if (t <= 0) continue;
+      const fade = clamp((f.N - meta[4 * i + 3]) / (0.05 * f.N + 2), 0, 1); if (fade <= 0) continue;
+      const a = viewPoint(seg[4 * i], seg[4 * i + 1], f), b = viewPoint(seg[4 * i] + (seg[4 * i + 2] - seg[4 * i]) * t, seg[4 * i + 1] + (seg[4 * i + 3] - seg[4 * i + 1]) * t, f);
+      const k = clamp(0.7 * (1 - Math.exp(-dpt / 90)) + 0.3 * meta[4 * i + 1] + (even[i] ? -0.03 : 0.03), 0, 1);
+      const w = Math.max(f.width * (0.22 + 0.78 * wt[i]) * (0.45 + 0.55 * fade), f.minW);
+      ctx2d.strokeStyle = 'rgb(' + colors[Math.round(k * 23)] + ')';
+      ctx2d.globalAlpha = clamp(f.inten * fade * (0.55 + 0.45 * wt[i]) * (pass > 1 ? 0.16 : 1), 0, 1);
+      ctx2d.lineWidth = pass > 1 ? w * pass + 2 * f.dpr * pal.glow * (pal.glow ? 1 : 0) : w;
+      if (pass > 1 && !pal.glow) continue;
+      ctx2d.beginPath(); ctx2d.moveTo(W / 2 + a[0], H / 2 - a[1]); ctx2d.lineTo(W / 2 + b[0], H / 2 - b[1]); ctx2d.stroke();
+    }
+  }
+  ctx2d.globalAlpha = 1; ctx2d.globalCompositeOperation = 'source-over';
+}
+
+/* ---------- camera, sway (same maths as the vertex shader, used for labels and the fallback) ---------- */
+const cam = { x: 0, y: 0, logS: 0, rot: 0, init: false };
+const fit = { c: 0, posVersion: -1, theta: 0, minX: 0, maxX: 1, minY: 0, maxY: 1 };
+let posVersion = 0;
+function computeFit(count) {
+  const { px, py } = T;
+  let sx = 0, sy = 0;
+  for (let i = 0; i < count; i++) { sx += px[i]; sy += py[i]; }
+  const theta = Math.hypot(sx, sy) > 1e-9 ? Math.PI / 2 - Math.atan2(sy, sx) : 0;
+  const c = Math.cos(theta), s = Math.sin(theta);
+  let minX = 1e30, maxX = -1e30, minY = 1e30, maxY = -1e30;
+  for (let i = 0; i < count; i++) {
+    const x = c * px[i] - s * py[i], y = s * px[i] + c * py[i];
+    if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
+  }
+  fit.c = count; fit.posVersion = posVersion; fit.theta = theta; fit.minX = minX; fit.maxX = maxX; fit.minY = minY; fit.maxY = maxY;
+}
+let W = 1, H = 1, dpr = 1;
+function viewPoint(wx, wy, f) {   // world -> device-pixel view coordinates (y up, origin at screen centre), with sway
+  const dx0 = (wx - f.cx) * f.scale, dy0 = (wy - f.cy) * f.scale;
+  const v0 = f.rot[0] * dx0 - f.rot[1] * dy0, v1 = f.rot[1] * dx0 + f.rot[0] * dy0;
+  const m = 0.5 * Math.min(W, H);
+  const d = Math.hypot(v0 - f.root[0], v1 - f.root[1]) / m;
+  const w = smooth(0, 1.5, d);
+  const ux = v0 / m, uy = v1 / m, T_ = f.time, A = f.swayAmp;
+  const sx = Math.sin(T_ * 0.55 + uy * 1.7 + ux * 0.6) * 0.012 * A + Math.sin(d * 6 - T_ * 2.2) * 0.014 * f.agit * A + f.lean[0] * 0.09;
+  const sy = Math.cos(T_ * 0.47 + ux * 1.5 - uy * 0.4) * 0.012 * A + Math.cos(d * 5 - T_ * 1.9) * 0.014 * f.agit * A + f.lean[1] * 0.09;
+  return [v0 + sx * w * m, v1 + sy * w * m];
+}
+
+/* ---------- UI ---------- */
+function applyPalette() {
+  const p = PAL[palKey], u = p.ui, r = document.documentElement.style;
+  r.setProperty('--fg', u[0]); r.setProperty('--dim', u[1]); r.setProperty('--ui', u[2]); r.setProperty('--line', u[3]); r.setProperty('--acc', u[4]);
+  const bg = 'rgb(' + p.bg.map(v => Math.round(v * 255)).join(',') + ')';
+  document.documentElement.style.background = bg; document.body.style.background = bg;
+  document.querySelector('meta[name=theme-color]').setAttribute('content', bg);
+  for (const b of document.querySelectorAll('.chip')) b.setAttribute('aria-pressed', String(b.dataset.k === palKey));
+}
+const chips = $('chips');
+for (const k of Object.keys(PAL)) {
+  const p = PAL[k], b = document.createElement('button');
+  b.className = 'chip'; b.dataset.k = k; b.textContent = p.name === 'Bioluminescent' ? 'Bio-lum' : p.name;
+  const css = c => 'rgb(' + c.map(v => Math.round(v * 255)).join(',') + ')';
+  b.style.background = 'linear-gradient(135deg,' + css(p.bg) + ' 0%,' + css(p.c[0]) + ' 35%,' + css(p.c[1]) + ' 65%,' + css(p.c[2]) + ' 100%)';
+  if (!p.add) { b.style.color = '#fff'; }
+  b.title = p.name;
+  b.addEventListener('click', () => { palKey = k; applyPalette(); });
+  chips.appendChild(b);
+}
+const sE = $('rE'), sO = $('rO');
+function syncSliders() { sE.value = turn.even; sO.value = turn.odd; $('vE').textContent = (+turn.even).toFixed(1) + '\u00b0'; $('vO').textContent = (+turn.odd).toFixed(1) + '\u00b0'; }
+let angleDirty = false;
+for (const [el, key] of [[sE, 'even'], [sO, 'odd']]) el.addEventListener('input', () => { turn[key] = +el.value; syncSliders(); angleDirty = true; });
+$('bTune').addEventListener('click', e => { const o = $('panel').classList.toggle('open'); e.currentTarget.setAttribute('aria-pressed', String(o)); });
+$('bAbout').addEventListener('click', e => { const o = $('about').classList.toggle('open'); e.currentTarget.setAttribute('aria-pressed', String(o)); });
+$('bTilt').addEventListener('click', enableGyro);
+const grow = { on: false, t0: 0 };
+function startGrow() { grow.on = true; grow.t0 = performance.now(); }
+$('bGrow').addEventListener('click', startGrow);
+
+/* ---------- main loop ---------- */
+const labels = $('labels'), lctx = labels.getContext('2d');
+function resize() {
+  dpr = Math.min(devicePixelRatio || 1, dprCap);
+  const cw = innerWidth, ch = innerHeight;
+  W = Math.max(1, Math.round(cw * dpr)); H = Math.max(1, Math.round(ch * dpr));
+  for (const c of [glCanvas, c2dCanvas, labels]) if (c) { c.width = W; c.height = H; }
+}
+addEventListener('resize', resize);
+
+let lastTs = 0, agit = 0, lastPtr = [0, 0], readoutKey = '', verified = false;
+const frameInfo = {};
+function frame(ts) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.1, Math.max(0.001, (ts - lastTs) / 1000)); const lastTs0 = lastTs; lastTs = ts;
+  const time = heldT !== null ? heldT : ts / 1000;
+  if (nBuilt < N_MAX) generate(Math.max(CONFIG.genBudgetMs, Math.min(300, (ts - lastTs0) * 0.5)));
+  else if (!verified) { verified = true; verifyTree(); }
+
+  // input easing (lands exactly on the target, as in the other pieces)
+  const ek = 1 - Math.exp(-dt * CONFIG.smoothing);
+  const ease = (a, b) => Math.abs(b - a) < 1e-4 ? b : a + (b - a) * ek;
+  now.progress = forcedP ?? ease(now.progress, target.progress);
+  now.opacity = ease(now.opacity, target.opacity);
+  now.down = ease(now.down, target.down);
+  for (const key of ['pointer', 'tilt']) now[key] = now[key].map((v, i) => ease(v, target[key][i]));
+  const sp = Math.hypot(target.pointer[0] - lastPtr[0], target.pointer[1] - lastPtr[1]) / dt; lastPtr = target.pointer.slice();
+  agit = Math.max(agit * Math.exp(-dt * 1.4), Math.min(1, sp * 0.35));
+  const lean = [clamp(now.pointer[0] + now.tilt[0], -1.3, 1.3), clamp(now.pointer[1] + now.tilt[1], -1.3, 1.3)];
+
+  if (angleDirty) { angleDirty = false; resetPositions(); }
+
+  // scroll -> number of integers, on a log scale
+  const kMax = Math.max(0, kReady - 1);
+  const kf = Math.min(now.progress * (K - 1), kMax);
+  const k0 = Math.floor(kf), k1 = Math.min(k0 + 1, kMax), kt = kf - k0;
+  const N = N_MIN * Math.pow(ratio, kf / (K - 1));
+  const Ni = Math.min(Math.floor(N), nBuilt);
+  const drawCount = countAtN[Ni];
+  ensurePos(Math.max(drawCount, ckCount[k1]));
+  if (Math.abs(Math.log(N / (wState.N || 1))) > 0.04 || wState.N === 0) reweight(Ni);
+  const maxD = bb.maxD[k0] + (bb.maxD[k1] - bb.maxD[k0]) * kt;
+  // fit: turn the coral so its bulk points up, then frame the rotated bounding box
+  if (!fit.c || fit.posVersion !== posVersion || Math.abs(Math.log(drawCount / fit.c)) > 0.012) computeFit(drawCount);
+  const uiPad = 0.82, aspectPad = 0.9;
+  const bw = Math.max(fit.maxX - fit.minX, 0.05), bh = Math.max(fit.maxY - fit.minY, 0.05);
+  const tScale = Math.log(aspectPad * Math.min(W / bw, H * uiPad / bh));
+  const rc = Math.cos(fit.theta), rs = Math.sin(fit.theta);
+  const rcx = (fit.minX + fit.maxX) / 2, rcy = (fit.minY + fit.maxY) / 2;   // centre in the rotated frame
+  const tx = rc * rcx + rs * rcy, ty = -rs * rcx + rc * rcy;                 // ... back in world coordinates
+  if (!cam.init) { cam.x = tx; cam.y = ty; cam.logS = tScale; cam.rot = fit.theta; cam.init = true; }
+  const ck = 1 - Math.exp(-dt * 5);
+  cam.x += (tx - cam.x) * ck; cam.y += (ty - cam.y) * ck; cam.logS += (tScale - cam.logS) * ck;
+  let dth = fit.theta - cam.rot; dth = Math.atan2(Math.sin(dth), Math.cos(dth)); cam.rot += dth * ck;
+  const scale = Math.exp(cam.logS), rot = [Math.cos(cam.rot), Math.sin(cam.rot)];
+
+  // growth
+  let growVal = 1e6;
+  if (grow.on) {
+    const u = clamp((performance.now() - grow.t0) / (CONFIG.growSeconds * 1000), 0, 1);
+    growVal = (1 - Math.pow(1 - u, 2.4)) * (maxD + 3);
+    if (u >= 1) grow.on = false;
+  }
+
+  const pal = PAL[palKey];
+  const pp = now.progress;
+  const wScale = clamp(Math.min(innerWidth, innerHeight) / 800, 0.45, 1.4);   // thinner lines on small screens
+  const width = CONFIG.widthTop * wScale * Math.pow(CONFIG.widthBottom / (CONFIG.widthTop * wScale), clamp(pp * 1.15, 0, 1)) * dpr;
+  const minW = 0.7 * dpr;
+  const inten = pal.int * clamp(Math.pow(3000 / Math.max(drawCount, 1), floatOK ? 0.36 : 0.5), floatOK ? 0.05 : 0.09, floatOK ? 3.0 : 1.5) * now.opacity * (pal.add ? 1 : 1);
+  const swayAmp = CONFIG.swayAmp * (reduced ? 0.3 : 1);
+  const rdx = (0 - cam.x) * scale, rdy = (0 - cam.y) * scale;
+  const rootV = [rot[0] * rdx - rot[1] * rdy, rot[1] * rdx + rot[0] * rdy];
+
+  if (gl) {
+    syncBuffers();
+    const viaFbo = floatOK && pal.add && ensureFbo();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, viaFbo ? fbo : null);
+    gl.viewport(0, 0, W, H);
+    if (viaFbo) gl.clearColor(0, 0, 0, 0); else gl.clearColor(pal.bg[0], pal.bg[1], pal.bg[2], 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(prog);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, pal.add ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA);
+    gl.uniform2f(U.uRes, W, H); gl.uniform2f(U.uCenter, cam.x, cam.y); gl.uniform2f(U.uRot, rot[0], rot[1]); gl.uniform1f(U.uScale, scale);
+    gl.uniform1f(U.uN, N); gl.uniform1f(U.uGrow, growVal); gl.uniform1f(U.uTime, time);
+    gl.uniform2f(U.uLean, lean[0], lean[1]); gl.uniform1f(U.uAgit, agit); gl.uniform1f(U.uSwayAmp, swayAmp);
+    gl.uniform2f(U.uRootV, rootV[0], rootV[1]);
+    gl.uniform1f(U.uWidth, width); gl.uniform1f(U.uMinW, minW); gl.uniform1f(U.uGlow, pal.glow * (1 - 0.6 * smooth(0.3, 1, pp))); gl.uniform1f(U.uInt, inten);
+    gl.uniform3fv(U.uC0, pal.c[0]); gl.uniform3fv(U.uC1, pal.c[1]); gl.uniform3fv(U.uC2, pal.c[2]);
+    gl.uniform1f(U.uAdd, pal.add); gl.uniform1f(U.uHot, viaFbo ? 0 : pal.hot); gl.uniform1f(U.uGlowAmt, pal.glow ? 1 : 0);
+    gl.bindVertexArray(vao);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, drawCount);
+    gl.bindVertexArray(null);
+    if (viaFbo) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.disable(gl.BLEND);
+      gl.useProgram(tm.p); gl.bindVertexArray(tm.vao);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, fboTex); gl.uniform1i(tm.uTex, 0);
+      gl.uniform3fv(tm.uBg, pal.bg); gl.uniform1f(tm.uExp, pal.exp); gl.uniform1f(tm.uHot, pal.hot);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.bindVertexArray(null);
+    }
+  }
+  const f = { cx: cam.x, cy: cam.y, rot, scale, root: rootV, time, lean, agit, swayAmp, grow: growVal, N, count: drawCount, width, minW, inten, dpr };
+  if (!gl) { if (!ctx2d) { initC2D(); resize(); } draw2d(f); }
+
+  // labels for the first few dozen numbers
+  lctx.clearRect(0, 0, W, H);
+  const la = (1 - smooth(0.06, 0.24, pp)) * now.opacity;
+  if (la > 0.01 && !Q.has('nolabels')) {
+    const maxLab = Math.min(CONFIG.labelCount, Ni);
+    lctx.textBaseline = 'middle';
+    const dark = !pal.add;
+    // collect the nodes first, then place each number's label in the first free spot around it (27 goes first)
+    const cand = [];
+    for (let n = 1; n <= maxLab; n++) {
+      const i = nodeAtN[n]; if (T.posValid <= i) continue;
+      if (T.depth[i] > growVal) continue;
+      const fade = clamp((N - T.meta[4 * i + 3]) / (0.05 * N + 2), 0, 1);
+      const v = viewPoint(T.px[i], T.py[i], f);
+      cand.push({ n, x: W / 2 + v[0], y: H / 2 - v[1], fade, big: n === 27 });
+    }
+    const placed = cand.map(c => { const r = (c.big ? 3.2 : 2.0) * dpr + 2 * dpr; return [c.x - r, c.y - r, c.x + r, c.y + r]; });
+    const overlaps = (b) => placed.some(p => b[0] < p[2] && b[2] > p[0] && b[1] < p[3] && b[3] > p[1]);
+    const order = cand.slice().sort((a, b) => (b.big ? 1 : 0) - (a.big ? 1 : 0));
+    const dirs = [[1, -1], [1, 0], [1, 1], [0, -1], [0, 1], [-1, -1], [-1, 0], [-1, 1]];
+    for (const c of order) {
+      c.a = la * c.fade * (c.big ? 1 : 0.8);
+      lctx.globalAlpha = c.a;
+      lctx.fillStyle = dark ? '#1b1714' : '#ffffff';
+      lctx.beginPath(); lctx.arc(c.x, c.y, (c.big ? 3.2 : 2.0) * dpr, 0, 6.2832); lctx.fill();
+      lctx.font = (c.big ? '600 ' : '400 ') + Math.round((c.big ? 13 : 10.5) * dpr) + 'px ui-monospace,Menlo,Consolas,monospace';
+      c.txt = c.big && check.ok ? '27 \u00b7 ' + check.steps27 + ' steps' : String(c.n);
+      const tw = lctx.measureText(c.txt).width, th = (c.big ? 14 : 12) * dpr, gap = 7 * dpr;
+      let best = null;
+      for (const [dx, dy] of dirs) {
+        const cx = c.x + dx * (gap + (dx !== 0 ? tw / 2 : 0)), cy = c.y + dy * (gap + (dy !== 0 ? th / 2 : 0));
+        const b = [cx - tw / 2 - 2 * dpr, cy - th / 2, cx + tw / 2 + 2 * dpr, cy + th / 2];
+        if (b[0] < 4 * dpr || b[2] > W - 4 * dpr || b[1] < 4 * dpr) continue;
+        if (!overlaps(b)) { best = { cx, cy, b }; break; }
+        if (!best && c.big) best = { cx, cy, b };
+      }
+      c.place = best;
+      if (best) placed.push(best.b);
+    }
+    for (const c of order) {
+      if (!c.place) continue;
+      lctx.globalAlpha = c.a;
+      lctx.fillStyle = dark ? '#1b1714' : '#e8f4ff';
+      lctx.textAlign = 'center'; lctx.textBaseline = 'middle';
+      lctx.fillText(c.txt, c.place.cx, c.place.cy);
+    }
+    lctx.textAlign = 'left';
+    lctx.globalAlpha = 1;
+  }
+
+  // readout
+  const rk = Ni + '|' + drawCount + '|' + (check.ok === false);
+  if (rk !== readoutKey) {
+    readoutKey = rk;
+    $('readout').textContent = Ni.toLocaleString('en-US') + ' numbers \u00b7 ' + drawCount.toLocaleString('en-US') + ' branches' + (check.ok === false ? ' \u00b7 path check FAILED' : '');
+  }
+  frameInfo.N = N; frameInfo.drawCount = drawCount; frameInfo.kf = kf; frameInfo.nBuilt = nBuilt;
+}
+
+/* ---------- start ---------- */
+try { if (gl) { initGL(); initTM(); } } catch (e) { console.warn('collatz-coral: WebGL2 failed, using canvas 2D.', e); gl = null; }
+if (!gl && N_MAX > CONFIG.maxNumbers2d && !Q.has('max')) { /* arrays were sized for the big case; just never generate past the 2D cap */ }
+resize();
+if (!gl) { initC2D(); resize(); }
+applyPalette(); syncSliders();
+// build enough of the tree for the first frame, the rest streams in
+while (nBuilt < N_MAX && kReady < 3) generate(50);
+if (heldT === null && forcedP === null && !embed) startGrow();
+requestAnimationFrame(frame);
+
+window.__coral = {
+  get renderer() { return gl ? 'webgl2' : 'canvas2d'; }, N_MAX, phone, check, T, frameInfo,
+  get nBuilt() { return nBuilt; }, collatzSteps, nodeAtN, countAtN,
+  setAngles(e, o) { turn.even = e; turn.odd = o; syncSliders(); angleDirty = true; },
+  setPalette(k) { palKey = k; applyPalette(); },
+};
+})();
+</script>
+</body>
+</html>
